@@ -12,6 +12,8 @@ const gameApi             = require('./gameApi');
 const { EmbedBuilder }    = require('discord.js');
 
 const CODE_TIMEOUT_MS = 15 * 60 * 1000;
+// Margen por diferencias de reloj entre este servidor y el del juego
+const CLOCK_SKEW_MS = 60 * 1000;
 const _codeTimeouts = new Map();
 const SEP = '\n――――――――――――――――――――\n';
 
@@ -21,7 +23,7 @@ async function denyAndClose(guild, targetId, reasonEs, reasonEn) {
 
     const slug = pending.channelSlug ?? targetId;
     await verificationStore.removePending(targetId);
-    _codeTimeouts.delete(targetId);
+    cancelChallengeTimeout(targetId);
 
     const channel = guild.channels.cache.get(pending.ticketChannelId);
     if (!channel) return;
@@ -40,11 +42,24 @@ async function denyAndClose(guild, targetId, reasonEs, reasonEn) {
     logger.info('VF_BUTTON', `${targetId} denied — ${reasonEs}`);
 }
 
+function timeoutReason(method) {
+    return method === 'donation'
+        ? ['No verificaste una donación en 15 minutos.', 'You did not verify a donation within 15 minutes.']
+        : ['No renombraste una empresa en 15 minutos.', 'You did not rename a company within 15 minutes.'];
+}
+
+// El desafío venció: solo se deniega si sigue siendo el mismo que se programó
+async function expireChallenge(guild, targetId, issuedAt) {
+    const pending = await verificationStore.getPending(targetId);
+    if (pending?.challengeCodeIssuedAt !== issuedAt) return;
+    await denyAndClose(guild, targetId, ...timeoutReason(pending.verificationMethod));
+}
+
 function scheduleChallengeTimeout(guild, targetId, issuedAt) {
     if (_codeTimeouts.has(targetId)) clearTimeout(_codeTimeouts.get(targetId));
     const remaining = Math.max(0, CODE_TIMEOUT_MS - (Date.now() - issuedAt));
     const tid = setTimeout(() => {
-        denyAndClose(guild, targetId, 'No renombraste una empresa en 15 minutos.', 'You did not rename a company within 15 minutes.').catch(() => {});
+        expireChallenge(guild, targetId, issuedAt).catch(() => {});
     }, remaining);
     _codeTimeouts.set(targetId, tid);
 }
@@ -55,6 +70,13 @@ function cancelChallengeTimeout(targetId) {
         _codeTimeouts.delete(targetId);
     }
 }
+
+const NO_CHALLENGE = {
+    verificationMethod:    null,
+    challengeCode:         null,
+    challengeAmount:       null,
+    challengeCodeIssuedAt: null,
+};
 
 const BUTTON_STATUS_MAP = {
     approve:          { immigrationStatus: 'citizen',   subStatus: null },
@@ -137,18 +159,22 @@ async function handleConfirm(interaction, targetId) {
             return interaction.followUp({ content: `No se encontró el registro de la solicitud. Por favor comenzá de nuevo.${SEP}Application record not found. Please start again.`, flags: 64 });
         }
 
-        const code     = `AR-${String(Math.floor(10000 + Math.random() * 90000))}`;
-        const issuedAt = Date.now();
-        await verificationStore.updatePending(targetId, { challengeCode: code, challengeCodeIssuedAt: issuedAt });
-
-        const slug = pending.channelSlug ?? targetId;
-        await interaction.channel.setName(`verification-${slug}`).catch(() => {});
-
-        const verifyRow = new ActionRowBuilder().addComponents(
+        const methodButtons = [
             new ButtonBuilder()
-                .setCustomId(`vf:verifyme:${targetId}`)
-                .setLabel('Verificar / Verify')
-                .setStyle(ButtonStyle.Success),
+                .setCustomId(`vf:methodcompany:${targetId}`)
+                .setLabel('Renombrar empresa / Rename company')
+                .setStyle(ButtonStyle.Primary),
+        ];
+        // Sin país en el juego no hay a quién donarle
+        if (pending.countryId) {
+            methodButtons.push(
+                new ButtonBuilder()
+                    .setCustomId(`vf:methoddonation:${targetId}`)
+                    .setLabel('Donar a mi país / Donate to my country')
+                    .setStyle(ButtonStyle.Primary),
+            );
+        }
+        methodButtons.push(
             new ButtonBuilder()
                 .setCustomId(`vf:tryagain:${targetId}`)
                 .setLabel('Intentar de nuevo / Try Again')
@@ -157,23 +183,112 @@ async function handleConfirm(interaction, targetId) {
 
         await interaction.message.edit({
             content:
-                `<@${targetId}> — Para verificar tu identidad, renombrá una de tus empresas a:\n\n` +
-                `**\`${code}\`**\n\n` +
-                `Una vez hecho, presioná **Verificar** abajo. Podés volver a cambiarle el nombre después.\n` +
-                `-# Tenés 15 minutos para completar este paso.` +
+                `<@${targetId}> — ¿Cómo querés verificar tu identidad?` +
                 SEP +
-                `<@${targetId}> — To verify your identity, please rename one of your companies to:\n\n` +
-                `**\`${code}\`**\n\n` +
-                `Once done, press **Verify** below. You can rename it back afterwards.\n` +
-                `-# You have 15 minutes to complete this step.`,
+                `<@${targetId}> — How do you want to verify your identity?`,
             embeds: [],
-            components: [verifyRow],
+            components: [new ActionRowBuilder().addComponents(methodButtons)],
+        });
+    } catch (err) {
+        logger.error('VF_BUTTON', `handleConfirm failed for ${targetId}: ${err.message}`);
+        await interaction.followUp({ content: `Algo salió mal. Por favor intentá de nuevo.${SEP}Something went wrong. Please try again.`, flags: 64 }).catch(() => {});
+    }
+}
+
+// ── Verification method ──────────────────────────────────────────────────────
+
+function buildVerifyRow(targetId) {
+    return new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+            .setCustomId(`vf:verifyme:${targetId}`)
+            .setLabel('Verificar / Verify')
+            .setStyle(ButtonStyle.Success),
+        new ButtonBuilder()
+            .setCustomId(`vf:tryagain:${targetId}`)
+            .setLabel('Intentar de nuevo / Try Again')
+            .setStyle(ButtonStyle.Danger),
+    );
+}
+
+// Monto al azar con centavos (nunca redondo), para que una donación
+// habitual del jugador no sirva como prueba
+function randomDonationAmount() {
+    const min = Math.round((config.donation?.minAmount ?? 0.1) * 100);
+    const max = Math.round((config.donation?.maxAmount ?? 5) * 100);
+    let cents;
+    do {
+        cents = min + Math.floor(Math.random() * (max - min + 1));
+    } while (cents % 10 === 0);
+    return cents / 100;
+}
+
+function companyInstructions(targetId, code) {
+    return `<@${targetId}> — Para verificar tu identidad, renombrá una de tus empresas a:\n\n` +
+        `**\`${code}\`**\n\n` +
+        `Una vez hecho, presioná **Verificar** abajo. Podés volver a cambiarle el nombre después.\n` +
+        `-# Tenés 15 minutos para completar este paso.` +
+        SEP +
+        `<@${targetId}> — To verify your identity, please rename one of your companies to:\n\n` +
+        `**\`${code}\`**\n\n` +
+        `Once done, press **Verify** below. You can rename it back afterwards.\n` +
+        `-# You have 15 minutes to complete this step.`;
+}
+
+function donationInstructions(targetId, amount, pending) {
+    const value = amount.toFixed(2);
+    const country = `[${pending.countryName}](<https://app.warera.io/country/${pending.countryId}>)`;
+    return `<@${targetId}> — Para verificar tu identidad, doná a tu país (${country}) exactamente esta cantidad de monedas:\n\n` +
+        `**\`${value}\`**\n\n` +
+        `Una vez hecho, presioná **Verificar** abajo. Las monedas donadas no se devuelven.\n` +
+        `-# Tenés 15 minutos para completar este paso.` +
+        SEP +
+        `<@${targetId}> — To verify your identity, donate exactly this amount of coins to your country (${country}):\n\n` +
+        `**\`${value}\`**\n\n` +
+        `Once done, press **Verify** below. Donated coins are not refunded.\n` +
+        `-# You have 15 minutes to complete this step.`;
+}
+
+async function handleMethod(interaction, method, targetId) {
+    if (interaction.user.id !== targetId) {
+        return interaction.reply({ content: `Solo el solicitante puede elegir el método.${SEP}Only the applicant can choose the method.`, flags: 64 });
+    }
+
+    await interaction.deferUpdate();
+
+    try {
+        const pending = await verificationStore.getPending(targetId);
+        if (!pending) {
+            return interaction.followUp({ content: `No se encontró el registro de la solicitud. Por favor comenzá de nuevo.${SEP}Application record not found. Please start again.`, flags: 64 });
+        }
+        // Evita generar un segundo desafío con doble clic
+        if (pending.challengeCodeIssuedAt) return;
+
+        const isDonation = method === 'donation';
+        const code     = isDonation ? null : `AR-${String(Math.floor(10000 + Math.random() * 90000))}`;
+        const amount   = isDonation ? randomDonationAmount() : null;
+        const issuedAt = Date.now();
+        await verificationStore.updatePending(targetId, {
+            verificationMethod:    method,
+            challengeCode:         code,
+            challengeAmount:       amount,
+            challengeCodeIssuedAt: issuedAt,
+        });
+
+        const slug = pending.channelSlug ?? targetId;
+        await interaction.channel.setName(`verification-${slug}`).catch(() => {});
+
+        await interaction.message.edit({
+            content: isDonation
+                ? donationInstructions(targetId, amount, pending)
+                : companyInstructions(targetId, code),
+            embeds: [],
+            components: [buildVerifyRow(targetId)],
         });
 
         scheduleChallengeTimeout(interaction.guild, targetId, issuedAt);
-        logger.info('VF_BUTTON', `Confirm: code ${code} issued to ${targetId}`);
+        logger.info('VF_BUTTON', `${method} challenge (${code ?? amount.toFixed(2)}) issued to ${targetId}`);
     } catch (err) {
-        logger.error('VF_BUTTON', `handleConfirm failed for ${targetId}: ${err.message}`);
+        logger.error('VF_BUTTON', `handleMethod failed for ${targetId}: ${err.message}`);
         await interaction.followUp({ content: `Algo salió mal. Por favor intentá de nuevo.${SEP}Something went wrong. Please try again.`, flags: 64 }).catch(() => {});
     }
 }
@@ -183,7 +298,7 @@ async function handleConfirm(interaction, targetId) {
 async function handleTryAgain(interaction, targetId) {
     const pending = await verificationStore.getPending(targetId);
 
-    if (pending?.challengeCode) {
+    if (pending?.challengeCodeIssuedAt) {
         const isApplicant = interaction.user.id === targetId;
         const isVerifier  = config.adminUsers?.includes(interaction.user.id) ||
             [config.roles.president, config.roles.secretaryOfState, config.roles.governmentOfficial, config.roles.verifier]
@@ -196,10 +311,10 @@ async function handleTryAgain(interaction, targetId) {
 
         await interaction.deferUpdate();
         const reasonEs = isApplicant
-            ? 'Elegiste no completar la verificación por nombre de empresa.'
+            ? 'Elegiste no completar la verificación.'
             : 'Un miembro del staff canceló el paso de verificación.';
         const reasonEn = isApplicant
-            ? 'You chose not to complete the company name verification.'
+            ? 'You chose not to complete the verification.'
             : 'A staff member cancelled the verification step.';
         await denyAndClose(interaction.guild, targetId, reasonEs, reasonEn);
         return;
@@ -209,7 +324,7 @@ async function handleTryAgain(interaction, targetId) {
         return interaction.reply({ content: `Solo el solicitante puede usar Intentar de nuevo.${SEP}Only the applicant can use Try Again.`, flags: 64 });
     }
 
-    await verificationStore.updatePending(targetId, { challengeCode: null, challengeCodeIssuedAt: null });
+    await verificationStore.updatePending(targetId, NO_CHALLENGE);
 
     const modal = new ModalBuilder()
         .setCustomId(`vf:modal:retry:${targetId}`)
@@ -249,7 +364,7 @@ async function handleModalRetry(interaction, targetId) {
         countryId:     data.countryId,
         countryCode:   data.country?.code ?? '',
         countryName:   data.country?.name ?? 'Unknown',
-        challengeCode: null,
+        ...NO_CHALLENGE,
     });
 
     await interaction.channel.setName(`applying-${slug}`).catch(() => {});
@@ -268,7 +383,54 @@ async function handleModalRetry(interaction, targetId) {
     await interaction.editReply(`Perfil actualizado.${SEP}Profile updated.`);
 }
 
-// ── Verify Me (company name check) ──────────────────────────────────────────
+// ── Verify Me ────────────────────────────────────────────────────────────────
+
+const MAX_ATTEMPTS = 4;
+const RETRY_DELAY_MS = 5000;
+
+// Reintenta mientras la API del juego devuelva null
+async function withRetries(request) {
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+        const result = await request();
+        if (result !== null) return result;
+        if (attempt < MAX_ATTEMPTS) await new Promise(r => setTimeout(r, RETRY_DELAY_MS));
+    }
+    return null;
+}
+
+// Devuelven true / false, o null si no se pudo consultar el juego
+async function checkCompanyName(pending) {
+    const companyData = await withRetries(() => gameApi.getCompanyIds(pending.gameUserId));
+    if (!companyData) return null;
+
+    const companyIds = Array.isArray(companyData) ? companyData : (companyData.items ?? []);
+    for (const companyId of companyIds) {
+        const company = await gameApi.getCompany(companyId);
+        if (company?.name === pending.challengeCode) return true;
+    }
+    return false;
+}
+
+async function checkDonation(pending) {
+    const result = await withRetries(() => gameApi.getDonations(pending.gameUserId, pending.countryId));
+    if (!result) return null;
+
+    const items = Array.isArray(result) ? result : (result.items ?? []);
+    const found = items.some(tx =>
+        tx.transactionType === 'donation' &&
+        tx.buyerId === pending.gameUserId &&
+        (tx.sellerCountryId ?? tx.countryId) === pending.countryId &&
+        !tx.muId && !tx.sellerMuId && !tx.partyId && !tx.sellerPartyId &&
+        Math.round(tx.money * 100) === Math.round(pending.challengeAmount * 100) &&
+        Date.parse(tx.createdAt) >= pending.challengeCodeIssuedAt - CLOCK_SKEW_MS
+    );
+
+    // Ayuda a diagnosticar si la API devuelve un formato distinto al esperado
+    if (!found && items.length) {
+        logger.warn('VF_BUTTON', `Donation not matched for ${pending.gameUserId}. Latest: ${JSON.stringify(items[0]).slice(0, 500)}`);
+    }
+    return found;
+}
 
 async function handleVerifyMe(interaction, targetId) {
     if (interaction.user.id !== targetId) {
@@ -280,38 +442,30 @@ async function handleVerifyMe(interaction, targetId) {
     await interaction.message.edit({ components: [] }).catch(() => {});
 
     const pending = await verificationStore.getPending(targetId);
-    if (!pending?.challengeCode) {
-        return interaction.followUp({ content: `No se encontró el código de verificación. Por favor comenzá de nuevo.${SEP}No verification code found. Please start again.`, flags: 64 });
+    if (!pending?.challengeCodeIssuedAt) {
+        return interaction.followUp({ content: `No se encontró una verificación activa. Por favor comenzá de nuevo.${SEP}No active verification found. Please start again.`, flags: 64 });
     }
 
-    const MAX_ATTEMPTS = 4;
-    const RETRY_DELAY_MS = 5000;
-    let companyData = null;
+    // Los desafíos creados antes de este cambio no tienen método: son de empresa
+    const isDonation = pending.verificationMethod === 'donation';
+    const found = isDonation ? await checkDonation(pending) : await checkCompanyName(pending);
 
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-        companyData = await gameApi.getCompanyIds(pending.gameUserId);
-        if (companyData !== null) break;
-        if (attempt < MAX_ATTEMPTS) await new Promise(r => setTimeout(r, RETRY_DELAY_MS));
-    }
-
-    if (!companyData) {
+    if (found === null) {
         await interaction.message.edit({ components: originalComponents }).catch(() => {});
         return interaction.followUp({ content: `<@${targetId}> — No se pudo conectar con los servidores del juego. Por favor esperá e intentá de nuevo.${SEP}<@${targetId}> — Could not reach the game servers. Please wait and try again.` });
     }
 
-    const companyIds = Array.isArray(companyData) ? companyData : (companyData.items ?? []);
-    let found = false;
-    for (const companyId of companyIds) {
-        const company = await gameApi.getCompany(companyId);
-        if (company?.name === pending.challengeCode) { found = true; break; }
-    }
-
     if (!found) {
         await interaction.message.edit({ components: originalComponents }).catch(() => {});
+        const amount = isDonation ? pending.challengeAmount.toFixed(2) : null;
         return interaction.followUp({
-            content: `<@${targetId}> — No se encontró una empresa con el nombre **\`${pending.challengeCode}\`** en tu cuenta. Asegurate de que el nombre sea exacto e intentá de nuevo.` +
-                SEP +
-                `<@${targetId}> — Could not find a company named **\`${pending.challengeCode}\`** on your account. Make sure the name is exact and try again.`,
+            content: isDonation
+                ? `<@${targetId}> — No se encontró una donación de **\`${amount}\`** monedas a tu país. Asegurate de que el monto sea exacto, esperá unos segundos e intentá de nuevo.` +
+                    SEP +
+                    `<@${targetId}> — Could not find a donation of **\`${amount}\`** coins to your country. Make sure the amount is exact, wait a few seconds and try again.`
+                : `<@${targetId}> — No se encontró una empresa con el nombre **\`${pending.challengeCode}\`** en tu cuenta. Asegurate de que el nombre sea exacto e intentá de nuevo.` +
+                    SEP +
+                    `<@${targetId}> — Could not find a company named **\`${pending.challengeCode}\`** on your account. Make sure the name is exact and try again.`,
         });
     }
 
@@ -341,7 +495,9 @@ async function handleVerifyMe(interaction, targetId) {
     });
 
     cancelChallengeTimeout(targetId);
-    logger.info('VF_BUTTON', `${targetId} passed company verification (${pending.challengeCode})`);
+    // Se limpia el desafío para que un reinicio no deniegue una solicitud ya verificada
+    await verificationStore.updatePending(targetId, NO_CHALLENGE);
+    logger.info('VF_BUTTON', `${targetId} passed ${isDonation ? 'donation' : 'company'} verification (${pending.challengeCode ?? pending.challengeAmount.toFixed(2)})`);
 }
 
 // ── Approve / status assignment ──────────────────────────────────────────────
@@ -476,10 +632,10 @@ async function recoverChallengeTimeouts(guild) {
     const all = await verificationStore.getAllPending().catch(() => []);
     let recovered = 0;
     for (const p of all) {
-        if (!p.challengeCode || !p.challengeCodeIssuedAt) continue;
+        if (!p.challengeCodeIssuedAt) continue;
         const age = Date.now() - p.challengeCodeIssuedAt;
         if (age >= CODE_TIMEOUT_MS) {
-            await denyAndClose(guild, p.discordId, 'No renombraste una empresa en 15 minutos.', 'You did not rename a company within 15 minutes.').catch(() => {});
+            await expireChallenge(guild, p.discordId, p.challengeCodeIssuedAt).catch(() => {});
         } else {
             scheduleChallengeTimeout(guild, p.discordId, p.challengeCodeIssuedAt);
             recovered++;
@@ -512,6 +668,8 @@ function register(buttonHandlers) {
         switch (action) {
             case 'confirm':    return handleConfirm(interaction, targetId);
             case 'tryagain':   return handleTryAgain(interaction, targetId);
+            case 'methodcompany':  return handleMethod(interaction, 'company', targetId);
+            case 'methoddonation': return handleMethod(interaction, 'donation', targetId);
             case 'verifyme':   return handleVerifyMe(interaction, targetId);
             default:           return handleTicketButton(interaction, action, targetId);
         }

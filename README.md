@@ -5,7 +5,7 @@ Bot de Discord que automatiza la verificación de ingreso de nuevos miembros de 
 ## Qué hace
 
 - Flujo de verificación completo con tickets privados por solicitud.
-- Valida la identidad del jugador contra la API de WarEra: el usuario renombra una empresa con un código único y el bot lo comprueba.
+- Valida la identidad del jugador contra la API de WarEra: el usuario elige entre renombrar una empresa con un código único o donar a su país un monto exacto, y el bot lo comprueba.
 - Resuelve el estado migratorio sugerido (ciudadano, residente, diplomático, visa de visitante, deportado) según el país del jugador y la diplomacia vigente.
 - Clasifica la build del jugador (guerra o economía) a partir de sus habilidades.
 - Sincroniza roles de Discord (gobierno, gabinete, congreso, estados migratorios) y deja un registro de auditoría de cambios de rol.
@@ -26,7 +26,7 @@ Bot de Discord que automatiza la verificación de ingreso de nuevos miembros de 
 1. El usuario usa `/verify` o el botón de la entrada al servidor.
 2. El bot busca su perfil en el juego y abre un canal de ticket privado.
 3. El usuario confirma que ese perfil es suyo.
-4. El bot genera un código y le pide renombrar una de sus empresas con ese código.
+4. El usuario elige el método: renombrar una empresa con un código, o donar a su país un monto al azar (rango configurable en `config.json` → `donation`).
 5. El bot consulta la API del juego y comprueba que el cambio se hizo.
 6. El staff aprueba o rechaza la solicitud con botones.
 7. El bot asigna los roles y cierra el ticket.

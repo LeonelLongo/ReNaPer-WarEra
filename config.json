@@ -20,6 +20,10 @@
     "econBuild": "1465868026787266781",
     "verifier": "1491560521562984599"
   },
+  "donation": {
+    "minAmount": 0.1,
+    "maxAmount": 5
+  },
   "channels": {
     "portOfEntry": "1412920929561870336",
     "ticketsCategory": "1397315202478899231",
