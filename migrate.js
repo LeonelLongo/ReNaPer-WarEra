@@ -44,6 +44,10 @@ CREATE TABLE IF NOT EXISTS pending_verifications (
     requested_at             BIGINT
 );
 
+-- Método de verificación elegido (también para bases ya existentes)
+ALTER TABLE pending_verifications ADD COLUMN IF NOT EXISTS verification_method TEXT;
+ALTER TABLE pending_verifications ADD COLUMN IF NOT EXISTS challenge_amount NUMERIC(12,2);
+
 -- Diplomacy (relations with other countries)
 CREATE TABLE IF NOT EXISTS diplomacy (
     country_id  TEXT PRIMARY KEY,

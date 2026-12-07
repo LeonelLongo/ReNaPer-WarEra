@@ -20,6 +20,7 @@ async function call(endpoint, params = {}, cacheTtlMs = 0) {
             headers: {
                 'Content-Type':  'application/json',
                 'Authorization': `Bearer ${API_KEY}`,
+                'X-API-Key':     API_KEY ?? '',
             },
             body: JSON.stringify(params)
         });
@@ -54,6 +55,7 @@ module.exports = {
     getMU:            (muId) => call('mu.getById', { muId }),
     getCompanyIds:    (userId) => call('company.getCompanies', { userId, perPage: 20 }),
     getCompany:       (companyId) => call('company.getById', { companyId }),
+    getDonations:     (userId, countryId) => call('transaction.getPaginatedTransactions', { userId, countryId, transactionType: 'donation', limit: 20 }),
     search:           (searchText) => call('search.searchAnything', { searchText }),
     raw: call
 };

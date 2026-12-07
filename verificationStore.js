@@ -32,7 +32,9 @@ function rowToPending(row) {
         countryName:      row.country_name,
         ticketChannelId:  row.ticket_channel_id,
         channelSlug:      row.channel_slug,
+        verificationMethod:    row.verification_method,
         challengeCode:         row.challenge_code,
+        challengeAmount:       row.challenge_amount != null ? Number(row.challenge_amount) : null,
         challengeCodeIssuedAt: row.challenge_code_issued_at ? Number(row.challenge_code_issued_at) : null,
         requestedAt:           row.requested_at ? Number(row.requested_at) : null,
     };
@@ -128,15 +130,18 @@ async function setPending(discordId, record) {
     await pool.query(`
         INSERT INTO pending_verifications
             (discord_id, game_user_id, game_username, country_id, country_code, country_name,
-             ticket_channel_id, channel_slug, challenge_code, challenge_code_issued_at, requested_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+             ticket_channel_id, channel_slug, challenge_code, challenge_code_issued_at, requested_at,
+             verification_method, challenge_amount)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
         ON CONFLICT (discord_id) DO UPDATE SET
             game_user_id=EXCLUDED.game_user_id, game_username=EXCLUDED.game_username,
             country_id=EXCLUDED.country_id, country_code=EXCLUDED.country_code,
             country_name=EXCLUDED.country_name, ticket_channel_id=EXCLUDED.ticket_channel_id,
             channel_slug=EXCLUDED.channel_slug, challenge_code=EXCLUDED.challenge_code,
             challenge_code_issued_at=EXCLUDED.challenge_code_issued_at,
-            requested_at=EXCLUDED.requested_at
+            requested_at=EXCLUDED.requested_at,
+            verification_method=EXCLUDED.verification_method,
+            challenge_amount=EXCLUDED.challenge_amount
     `, [
         discordId,
         r.gameUserId             ?? null,
@@ -149,6 +154,8 @@ async function setPending(discordId, record) {
         r.challengeCode          ?? null,
         r.challengeCodeIssuedAt  ?? null,
         r.requestedAt            ?? Date.now(),
+        r.verificationMethod     ?? null,
+        r.challengeAmount        ?? null,
     ]);
 }
 
